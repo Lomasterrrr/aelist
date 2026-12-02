@@ -75,13 +75,12 @@ static u_char Pflag;		     /* -P */
 static void noreturn
 finish(int sig)
 {
-	(void)sig;
 	endwin();
 	if (ev)
 		free(ev);
 	while (psiz)
 		free(pv[--psiz]);
-	exit(0);
+	exit(sig);
 }
 
 /*
@@ -118,7 +117,7 @@ exec(void)
 		return;
 	pid_t pid = fork();
 	if (pid < 0)
-		finish(0);
+		finish(1);
 	else if (pid == 0) {
 		if (setsid() < 0)
 			_exit(1);
@@ -155,12 +154,15 @@ parsepath(void)
 	char *tmp = getenv("PATH");
 	char *p = (tmp) ? strdup(tmp) : NULL;
 	if (!p)
-		return;
+		finish(1);
 	tmp = strtok(p, ":");
 	while (tmp) {
 		if (psiz >= MAXPATHS)
 			break;
-		pv[psiz++] = strdup(tmp);
+		pv[psiz] = strdup(tmp);
+		if (!pv[psiz])
+			finish(1);
+		++psiz;
 		tmp = strtok(NULL, ":");
 	}
 	free(p);
@@ -182,34 +184,47 @@ search(char *in)
 
 	getyx(stdscr, y, x);
 	n = sum = evsiz;
+	last = NULL;
+
 	while (n--)
 		if (!strstr(ev[n].name, in))
 			--sum;
 
+	if (!sum) {
+		if (mode != MODELINE)
+			mvprintw((Sflag) ? 0 : 1, 0, "no matches found\n");
+		goto skip;
+	}
+
+	/* bug with -n1 */
 	for (n = 0; n < evsiz && fi <= nprompt; n++) {
-		if (!strcmp(ev[n].name, in)) {
-			last = &ev[n];
+		exe_t *ep = &ev[n];
+		if (!strcmp(ep->name, in)) {
+			last = ep;
 			s = 1;
 		}
-
-		if (strstr(ev[n].name, in)) {
+		if (strstr(ep->name, in)) {
 			if (!s)
-				last = &ev[n];
+				last = ep;
 			if (mode == MODELONG || mode == MODESHORT)
 				mvprintw((Sflag) ? 0 : 1, 0,
-				    "exec %s (%s) %ld\n", last->path,
-				    bytesfmt(ev[n].siz), sum);
+				    "exec %s (%s) %zu\n", last->path,
+				    bytesfmt(last->siz), sum);
 			if (mode == MODELONG) {
 				mvhline((Sflag) ? 2 : 3, 0, ACS_HLINE, 45);
 				mvprintw(fi + ((Sflag) ? 2 : 3), 0, "%s\n",
-				    ev[n].name);
+				    ep->name);
 			}
 			++fi;
 		}
 	}
-	while (fi <= nprompt) {
-		move(fi++ + ((Sflag) ? 2 : 3), 0);
-		clrtoeol();
+
+skip:
+	if (mode == MODELONG) {
+		while (fi <= nprompt) {
+			move(fi++ + ((Sflag) ? 2 : 3), 0);
+			clrtoeol();
+		}
 	}
 
 	move(y, x);
@@ -247,12 +262,14 @@ init(void)
 				continue;
 			if (stat(buf, &st) < 0)
 				continue;
+			if (!S_ISREG(st.st_mode))
+				continue;
 
 			if (evsiz == evcap) {
 				evcap = evcap + 1024;
 				exe_t *t = realloc(ev, evcap * sizeof(exe_t));
 				if (!t)
-					finish(0);
+					finish(1);
 				ev = t;
 			}
 
@@ -268,7 +285,7 @@ init(void)
 
 	if (evsiz == 0) {
 		fprintf(stderr, "Not found files in paths!\n");
-		finish(0);
+		finish(1);
 	}
 }
 
@@ -286,13 +303,16 @@ loop(void)
 	char in[2048];
 	chtype c;
 
+	/* first executable */
+	last = ev;
+
 	switch (mode) {
 	case MODELONG:
 	case MODESHORT:
 		if (!Sflag)
-			mvprintw(0, 0, "loaded %ld files from %ld paths (%s)\n",
+			mvprintw(0, 0, "loaded %zu files from %zu paths (%s)\n",
 			    evsiz, psiz, bytesfmt(totsiz));
-		mvprintw((Sflag) ? 0 : 1, 0, "exec %s (%s) %ld\n", ev->path,
+		mvprintw((Sflag) ? 0 : 1, 0, "exec %s (%s) %zu\n", ev->path,
 		    bytesfmt(ev->siz), evsiz);
 		break;
 	}
@@ -302,6 +322,8 @@ loop(void)
 
 	while ((c = getch()) != '\n') {
 		switch (c) {
+		case ERR:
+			finish(1);
 		case KEY_BACKSPACE:
 		case 127:
 			if (n > 0) {
@@ -326,6 +348,9 @@ loop(void)
 		in[n] = 0;
 		search(in);
 	}
+
+	if (!last)
+		finish(0);
 
 	exec();
 
@@ -394,7 +419,7 @@ main(int c, char **av)
 				    "Failed convert"
 				    " \"%s\" to num\n",
 				    optarg);
-				finish(0);
+				finish(1);
 			}
 			while (isspace((u_char)*endp))
 				endp++;
@@ -416,8 +441,12 @@ main(int c, char **av)
 	c -= optind;
 	av += optind;
 
-	while (c-- > 0 && psiz < MAXPATHS)
-		pv[psiz++] = strdup(*av++);
+	while (c-- > 0 && psiz < MAXPATHS) {
+		pv[psiz] = strdup(*av++);
+		if (!pv[psiz])
+			finish(1);
+		++psiz;
+	}
 	if (psiz < MAXPATHS && (psiz == 0 || Pflag))
 		parsepath();
 	if (psiz >= MAXPATHS)
